@@ -1,0 +1,254 @@
+name: learn-cdc
+
+networks:
+  # api_net: client → gateway plane. Models a public ingress / LB in front of
+  # the gateway. The only services here are the gateway itself and things that
+  # are clients of it (loadgen, GUIs, orchestrator's HTTP admin calls).
+  api_net:
+  # source_net / target_net: the two isolated tenant-env planes. DBs in one
+  # env are not directly addressable from the other; only the gateway,
+  # Kafka Connect, and the orchestrator straddle both.
+  source_net:
+  target_net:
+  # infra_net: Kafka + Connect internal plane.
+  infra_net:
+
+volumes:
+  source_pg_data:
+  target_pg_data:
+  source_mongo_data:
+  target_mongo_data:
+  kafka_data:
+
+services:
+  # --- SOURCE ENV ("public") ---
+  source-postgres:
+    image: postgres:16
+    container_name: source-postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=5
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_connections=100
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+    ports:
+      - "${SOURCE_PG_PORT}:5432"
+    volumes:
+      - source_pg_data:/var/lib/postgresql/data
+      - ./sql/source_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    networks: [source_net, infra_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  source-mongo:
+    image: mongo:7
+    container_name: source-mongo
+    # Single-node replica set so change streams work. Bootstrap (rs.initiate) is done by `make bootstrap`.
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "${SOURCE_MONGO_PORT}:27017"
+    volumes:
+      - source_mongo_data:/data/db
+      - ./mongo/init-source.js:/init.js:ro
+    networks: [source_net, infra_net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # --- TARGET ENV ("private") ---
+  target-postgres:
+    image: postgres:16
+    container_name: target-postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=5
+      - -c
+      - max_wal_senders=5
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+    ports:
+      - "${TARGET_PG_PORT}:5432"
+    volumes:
+      - target_pg_data:/var/lib/postgresql/data
+      - ./sql/target_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    networks: [target_net, infra_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  target-mongo:
+    image: mongo:7
+    container_name: target-mongo
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "${TARGET_MONGO_PORT}:27017"
+    volumes:
+      - target_mongo_data:/data/db
+      - ./mongo/init-target.js:/init.js:ro
+    networks: [target_net, infra_net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # --- INFRA: Kafka (KRaft single broker) + Kafka Connect ---
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # KRaft requires a 16-byte UUID encoded as 22-char URL-safe base64 (no padding).
+      CLUSTER_ID: MkU3OEVGRjVDRDIyNEY0OQ
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "${KAFKA_PORT}:9092"
+    # Kafka itself only needs infra_net; only Connect needs to reach the env DBs.
+    networks: [infra_net]
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  kafka-connect:
+    build: ./connect
+    container_name: kafka-connect
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:9092
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_REST_PORT: 8083
+      CONNECT_GROUP_ID: connect-cluster
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx768m"
+    ports:
+      - "${CONNECT_PORT}:8083"
+    # Connect must reach Kafka AND both env DBs (sources on source_net, sinks on target_net).
+    networks: [infra_net, source_net, target_net]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8083/ >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # --- APP ---
+  gateway:
+    build: ./gateway
+    container_name: gateway
+    depends_on:
+      source-postgres:
+        condition: service_healthy
+      source-mongo:
+        condition: service_healthy
+      target-postgres:
+        condition: service_healthy
+      target-mongo:
+        condition: service_healthy
+    environment:
+      GATEWAY_ADDR: ":8080"
+      TENANT_ID: ${TENANT_ID}
+      SOURCE_PG_DSN: postgres://${PG_USER}:${PG_PASSWORD}@source-postgres:5432/${PG_DB}?sslmode=disable
+      TARGET_PG_DSN: postgres://${PG_USER}:${PG_PASSWORD}@target-postgres:5432/${PG_DB}?sslmode=disable
+      SOURCE_MONGO_URI: mongodb://source-mongo:27017/?replicaSet=rs0
+      TARGET_MONGO_URI: mongodb://target-mongo:27017/?replicaSet=rs0
+      MONGO_DB: ${MONGO_DB}
+    ports:
+      - "${GATEWAY_PORT}:8080"
+    # Gateway is the boundary: clients hit it on api_net; it talks to both env DBs.
+    networks: [api_net, source_net, target_net]
+    # No healthcheck: the distroless base has no shell/wget/curl. The gateway
+    # binds in <1s; clients (loadgen) retry on connection errors.
+
+  loadgen:
+    build: ./loadgen
+    container_name: loadgen
+    depends_on:
+      gateway:
+        condition: service_started
+    environment:
+      GATEWAY_URL: http://gateway:8080
+      TENANT_ID: ${TENANT_ID}
+      QPS: "3"
+    # loadgen is a client of the gateway only. Lives on the API plane.
+    networks: [api_net]
+    profiles: ["load"]   # only starts with --profile load
+
+  pgadmin:
+    image: dpage/pgadmin4:8
+    container_name: pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@local.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - ./scripts/pgadmin-servers.json:/pgadmin4/servers.json:ro
+      - ./scripts/pgadmin.pgpass:/pgpass
+    ports:
+      - "5050:80"
+    # pgadmin reaches both PGs, so it needs both env-nets.
+    networks: [source_net, target_net]
+    profiles: ["gui"]
+
+  orchestrator:
+    build: ./orchestrator
+    container_name: orchestrator
+    environment:
+      GATEWAY_URL: http://gateway:8080
+      TENANT_ID: ${TENANT_ID}
+      SOURCE_PG_DSN: postgres://${PG_USER}:${PG_PASSWORD}@source-postgres:5432/${PG_DB}?sslmode=disable
+      TARGET_PG_DSN: postgres://${PG_USER}:${PG_PASSWORD}@target-postgres:5432/${PG_DB}?sslmode=disable
+      SOURCE_MONGO_URI: mongodb://source-mongo:27017/?replicaSet=rs0
+      TARGET_MONGO_URI: mongodb://target-mongo:27017/?replicaSet=rs0
+      MONGO_DB: ${MONGO_DB}
+    # Orchestrator hits gateway over api_net (admin endpoints) and writes
+    # markers directly to both env DBs on source_net + target_net.
+    networks: [api_net, source_net, target_net]
+    profiles: ["tools"]   # invoked on demand via `docker compose run`

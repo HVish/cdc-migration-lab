@@ -1,0 +1,33 @@
+# ---- Go binaries ----
+# Each module is named after its directory; `go build .` inside the module
+# produces a binary by that name in the working tree.
+gateway/gateway
+loadgen/loadgen
+orchestrator/orchestrator
+
+# Anywhere in the tree, including a top-level `go build ./...`:
+**/gateway
+**/loadgen
+**/orchestrator
+!**/gateway/                 # but keep the source directories themselves
+!**/loadgen/
+!**/orchestrator/
+!**/cmd/gateway/
+!**/cmd/loadgen/
+!**/cmd/orchestrator/
+
+# Go test binaries
+*.test
+*.out
+
+# ---- OS / editor ----
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ---- Local secrets / runtime state ----
+# .env is committed (toy creds for the lab). If you fork this for anything
+# real, remove this comment and uncomment the next line:
+# .env
